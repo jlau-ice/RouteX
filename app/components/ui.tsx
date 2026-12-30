@@ -1,8 +1,18 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 export type IconName =
+  | "pencil"
+  | "trash"
+  | "down"
+  | "person"
+  | "bolt"
+  | "ban"
+  | "swap"
+  | "globe"
+  | "filter"
+  | "logout"
   | "route"
   | "layers"
   | "nodes"
@@ -22,6 +32,36 @@ export type IconName =
   | "eye"
   | "shield";
 const paths: Record<IconName, React.ReactNode> = {
+  pencil: (
+    <path d="m15 5 4 4M4 20l4.5-1L21 6.5a2 2 0 0 0 0-3.5 2.5 2.5 0 0 0-3.5 0L5 15.5 4 20Z" />
+  ),
+  trash: (
+    <path d="M3 6h18m-15 0 1 14a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1l1-14M9 6V3h6v3m-5 4v7m4-7v7" />
+  ),
+  down: <path d="m6 9 6 6 6-6" />,
+  person: (
+    <>
+      <circle cx="12" cy="8" r="4" />
+      <path d="M4 21a8 7 0 0 1 16 0" />
+    </>
+  ),
+  bolt: <path d="M14 2 4 14h7l-1 8 10-13h-7l1-7Z" />,
+  ban: (
+    <>
+      <circle cx="12" cy="12" r="9" />
+      <path d="m6 6 12 12" />
+    </>
+  ),
+  swap: <path d="M4 7h16m-5-5 5 5-5 5m5 5H4m5-5-5 5 5 5" />,
+  globe: (
+    <>
+      <circle cx="12" cy="12" r="9" />
+      <ellipse cx="12" cy="12" rx="4" ry="9" />
+      <path d="M3 12h18" />
+    </>
+  ),
+  filter: <path d="M3 6h18M6 12h12m-9 6h6" />,
+  logout: <path d="M10 4H4v16h6m-1-8h12m-5-5 5 5-5 5" />,
   route: (
     <>
       <path d="M5 4h5a4 4 0 0 1 0 8H5m5 0 8 8M5 4v16M15 4l4 4-4 4" />
@@ -179,14 +219,28 @@ export function NodePicker({
   onChange: (nodes: string[]) => void;
 }) {
   const [search, setSearch] = useState("");
-  const filtered = nodes.filter((node) =>
-    node.toLowerCase().includes(search.toLowerCase()),
-  );
+  const [onlySelected, setOnlySelected] = useState(false);
   const chosen = new Set(selected);
-  const missing = selected.filter((node) => !nodes.includes(node));
+  const filtered = nodes.filter(
+    (node) =>
+      (!onlySelected || chosen.has(node)) &&
+      node.toLowerCase().includes(search.trim().toLowerCase()),
+  );
+  const missing = selected.filter(
+    (node) =>
+      !nodes.includes(node) &&
+      node.toLowerCase().includes(search.trim().toLowerCase()),
+  );
   return (
     <div className="node-picker">
       <div className="picker-toolbar">
+        <button
+          className="chip"
+          aria-pressed={onlySelected}
+          onClick={() => setOnlySelected(!onlySelected)}
+        >
+          {onlySelected ? "显示全部" : "只看已选"}
+        </button>
         <div className="search-input">
           <Icon name="search" />
           <input
@@ -199,13 +253,18 @@ export function NodePicker({
         <button
           className="text-button"
           onClick={() => onChange([...new Set([...selected, ...filtered])])}
-          disabled={!filtered.length}
+          disabled={onlySelected || !filtered.length}
         >
           全选结果
         </button>
         <button
           className="text-button"
-          onClick={() => onChange([])}
+          onClick={() => {
+            if (window.confirm("清空本组的全部已选节点？")) {
+              onChange([]);
+              setOnlySelected(false);
+            }
+          }}
           disabled={!selected.length}
         >
           清空
@@ -235,11 +294,13 @@ export function NodePicker({
           </label>
         ))}
       </div>
-      {!filtered.length && (
+      {!filtered.length && !missing.length && (
         <p className="muted small">
-          {nodes.length
-            ? "没有匹配的节点，试试其他关键词。"
-            : "先添加订阅并刷新节点，即可在这里选择。"}
+          {onlySelected && !selected.length
+            ? "尚未选择节点，点击「显示全部」继续添加。"
+            : nodes.length
+              ? "没有匹配的节点，试试其他关键词。"
+              : "先添加订阅并刷新节点，即可在这里选择。"}
         </p>
       )}
       <p className="muted small">
@@ -291,10 +352,33 @@ export function MultiTarget({
   onChange: (targets: string[]) => void;
 }) {
   const [query, setQuery] = useState("");
+  const ref = useRef<HTMLDetailsElement>(null);
+  useEffect(() => {
+    const close = (e: Event) => {
+      if (ref.current && !ref.current.contains(e.target as Node))
+        ref.current.open = false;
+    };
+    document.addEventListener("pointerdown", close);
+    return () => document.removeEventListener("pointerdown", close);
+  }, []);
   const all = sections.flatMap((section) => section.values);
   const missing = selected.filter((item) => !all.includes(item));
   return (
-    <details className="target-picker">
+    <details
+      ref={ref}
+      className="target-picker"
+      onKeyDown={(e) => {
+        if (e.key === "Escape") e.currentTarget.open = false;
+      }}
+      onToggle={(e) => {
+        if (e.currentTarget.open) {
+          setQuery("");
+          e.currentTarget
+            .querySelector("input")
+            ?.focus({ preventScroll: true });
+        }
+      }}
+    >
       <summary>
         <span>
           {selected.length
@@ -311,7 +395,7 @@ export function MultiTarget({
           onChange={(event) => setQuery(event.target.value)}
         />
         <p className="small muted">
-          第一项为默认目标；取消后重新勾选可调整顺序。
+          勾选可用出口，点击「设为默认」调整首选项。
         </p>
         <div className="target-list">
           {[{ label: "已失效", values: missing }, ...sections].map(
@@ -323,21 +407,36 @@ export function MultiTarget({
                 <div key={section.label}>
                   <h4>{section.label}</h4>
                   {values.map((value) => (
-                    <label key={value}>
-                      <input
-                        type="checkbox"
-                        checked={selected.includes(value)}
-                        onChange={() =>
-                          onChange(
-                            selected.includes(value)
-                              ? selected.filter((item) => item !== value)
-                              : [...selected, value],
-                          )
-                        }
-                      />
-                      <span>{value}</span>
-                      {selected[0] === value && <small>默认</small>}
-                    </label>
+                    <div className="target-choice" key={value}>
+                      <label>
+                        <input
+                          type="checkbox"
+                          checked={selected.includes(value)}
+                          onChange={() =>
+                            onChange(
+                              selected.includes(value)
+                                ? selected.filter((item) => item !== value)
+                                : [...selected, value],
+                            )
+                          }
+                        />
+                        <span>{value}</span>
+                        {selected[0] === value && <small>默认</small>}
+                      </label>
+                      {selected.includes(value) && selected[0] !== value && (
+                        <button
+                          className="text-button"
+                          onClick={() =>
+                            onChange([
+                              value,
+                              ...selected.filter((v) => v !== value),
+                            ])
+                          }
+                        >
+                          设为默认
+                        </button>
+                      )}
+                    </div>
                   ))}
                 </div>
               ) : null;
@@ -346,5 +445,44 @@ export function MultiTarget({
         </div>
       </div>
     </details>
+  );
+}
+
+export function Sheet({
+  title,
+  onClose,
+  children,
+}: {
+  title: string;
+  onClose: () => void;
+  children: React.ReactNode;
+}) {
+  const ref = useRef<HTMLDialogElement>(null);
+  useEffect(() => {
+    const dialog = ref.current!;
+    dialog.showModal();
+    dialog
+      .querySelector<HTMLElement>('input[type="search"],textarea')
+      ?.focus({ preventScroll: true });
+    return () => dialog.close();
+  }, []);
+  return (
+    <dialog
+      className="sheet"
+      aria-label={title}
+      ref={ref}
+      onCancel={(e) => {
+        e.preventDefault();
+        onClose();
+      }}
+    >
+      <div className="sheet-title">
+        <h2>{title}</h2>
+        <button className="icon-button" aria-label="关闭" onClick={onClose}>
+          <Icon name="close" />
+        </button>
+      </div>
+      {children}
+    </dialog>
   );
 }

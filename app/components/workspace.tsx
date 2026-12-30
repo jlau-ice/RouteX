@@ -133,13 +133,11 @@ function replaceTargets(
 
 export default function Workspace({
   baseCounts,
-  baseCount,
   storageMode,
   managed,
   adminEnabled,
 }: {
   baseCounts: Record<string, number>;
-  baseCount: number;
   storageMode: StorageMode;
   adminEnabled?: boolean;
   managed?: { id: string; revision: string; config: AppConfig };
@@ -162,6 +160,8 @@ export default function Workspace({
     error?: boolean;
   } | null>(null);
   const [bulk, setBulk] = useState("");
+  const [importVersion, setImportVersion] = useState(0);
+  const [editingSource, setEditingSource] = useState<string | null>(null);
   const [importing, setImporting] = useState(false);
   const [loadInput, setLoadInput] = useState("");
   const [origin, setOrigin] = useState("");
@@ -330,7 +330,7 @@ export default function Workspace({
     [config.groups, currentPreview],
   );
   const counts = currentPreview?.categoryCounts ?? baseCounts;
-  const categories = Object.keys(counts);
+
   const sections: TargetSection[] = [
     { label: "内置策略", values: [MAIN_GROUP, AUTO_GROUP, "DIRECT", "REJECT"] },
     {
@@ -410,7 +410,7 @@ export default function Workspace({
         });
         setRevision(data.revision);
         setSaved({ ...saved, config: draft });
-        setView("publish");
+        navigate("publish");
         setMessage({
           text: "原链接已更新，在 Clash 中刷新订阅即可应用本次修改。",
         });
@@ -438,7 +438,7 @@ export default function Workspace({
         config: draft,
         storage: storageMode,
       });
-      setView("publish");
+      navigate("publish");
       setMessage({
         text: update
           ? "原链接已更新，在 Clash 中刷新订阅即可应用本次修改。"
@@ -480,19 +480,22 @@ export default function Workspace({
         });
       return next;
     });
-  const addSource = () =>
+  const addSource = () => {
+    const id = crypto.randomUUID();
+    setEditingSource(id);
     setConfig((previous) => ({
       ...previous,
       subscriptions: [
         ...previous.subscriptions,
         {
-          id: crypto.randomUUID(),
+          id,
           label: `订阅 ${previous.subscriptions.length + 1}`,
           url: "",
           enabled: true,
         },
       ],
     }));
+  };
   const importSources = () => {
     const urls = bulk
       .split(/\s+/)
@@ -615,6 +618,8 @@ export default function Workspace({
       if (issue) throw new Error(issue);
       const next = withIds(draft);
       setConfig(next);
+      setImportVersion((v) => v + 1);
+      setEditingSource(null);
       if (!managed)
         setSaved(
           validSaved(value.saved) &&
@@ -632,12 +637,61 @@ export default function Workspace({
     });
   };
 
+  const navigate = (next: View) => {
+    setView(next);
+    setYamlText("");
+    window.scrollTo({ top: 0 });
+  };
+  useEffect(() => {
+    if (!message || message.error) return;
+    const timer = window.setTimeout(() => setMessage(null), 4200);
+    return () => window.clearTimeout(timer);
+  }, [message]);
+  useEffect(() => {
+    if (!editingSource || view !== "sources") return;
+    const field = document.querySelector<HTMLInputElement>(
+      ".editing .subscription-url",
+    );
+    field?.focus();
+    field?.select();
+  }, [editingSource, view]);
+  const exportBackup = () => {
+    downloadFile(
+      "routex-backup.json",
+      JSON.stringify(
+        { version: 1, config, saved: managed ? undefined : saved },
+        null,
+        2,
+      ),
+    );
+    setMessage({
+      text: managed
+        ? "备份含订阅地址，请妥善保管。"
+        : "备份已下载，包含订阅和编辑凭证，请妥善保管。",
+    });
+  };
   const currentView = VIEWS.find((item) => item.id === view)!;
   return (
     <div className="workspace">
       <a className="skip-link" href="#main">
         跳转到内容
       </a>
+      {message && (
+        <div
+          role={message.error ? "alert" : "status"}
+          className={`notice ${message.error ? "error" : ""}`}
+        >
+          <Icon name={message.error ? "shield" : "check"} />
+          <span>{message.text}</span>
+          <button
+            aria-label="关闭提示"
+            className="icon-button"
+            onClick={() => setMessage(null)}
+          >
+            <Icon name="close" />
+          </button>
+        </div>
+      )}
       <aside className="sidebar">
         <Link
           className="brand"
@@ -648,194 +702,218 @@ export default function Workspace({
             <Icon name="route" />
           </span>
           Route<span className="brand-x">X</span>
-          <span className="brand-dot" />
         </Link>
-        <div className="workspace-label">PERSONAL WORKSPACE</div>
+        <div className="workspace-label">工作区</div>
         <nav aria-label="工作区导航">
-          {VIEWS.map((item, index) => (
+          {VIEWS.map((item) => (
             <button
               key={item.id}
               className={`nav-item ${view === item.id ? "active" : ""}`}
               aria-current={view === item.id ? "page" : undefined}
-              onClick={() => {
-                setView(item.id);
-                setYamlText("");
-              }}
+              onClick={() => navigate(item.id)}
             >
               <Icon name={item.icon} />
               <span>{item.title}</span>
-              <small>0{index + 1}</small>
+              <small>
+                {item.id === "sources" ? (
+                  config.subscriptions.length
+                ) : item.id === "nodes" ? (
+                  config.groups.length
+                ) : item.id === "rules" ? (
+                  config.customRules.length
+                ) : saved && dirty ? (
+                  <i className="unsaved" />
+                ) : null}
+              </small>
             </button>
           ))}
         </nav>
-        <div className="sidebar-note">
-          <div>
-            <span className="status-dot" />
-            默认规则模板
-          </div>
-          <p>
-            参考 iKuuu · {formatNumber(baseCount)} 条
-            <br />
-            你的线路，由你决定。
-          </p>
-          <span className="engine-line" />
+        <div className="tools">
+          <div className="workspace-label">常用操作</div>
+          <button
+            className="tool"
+            disabled={!saved || !!busy}
+            title={saved ? "复制已发布的聚合链接" : "发布后即可复制"}
+            onClick={() => void copy(subUrl, "聚合链接")}
+          >
+            <Icon name="copy" />
+            复制订阅链接
+          </button>
+          <button
+            className="tool"
+            title="导入配置备份"
+            aria-label="导入配置备份"
+            onClick={() => fileInput.current?.click()}
+            disabled={!!busy || !ready}
+          >
+            <Icon name="upload" />
+            导入备份
+          </button>
+          <button
+            className="tool"
+            title="导出配置备份"
+            aria-label="导出配置备份"
+            disabled={!!busy || !ready}
+            onClick={exportBackup}
+          >
+            <Icon name="download" />
+            导出备份
+          </button>
+          <input
+            className="visually-hidden"
+            type="file"
+            accept=".json,application/json"
+            ref={fileInput}
+            aria-label="选择配置备份文件"
+            onChange={(event) => {
+              void importBackup(event.target.files?.[0]);
+              event.target.value = "";
+            }}
+          />
         </div>
         <div className="sidebar-bottom">
-          <span className="avatar">RX</span>
+          <span className="avatar">
+            <Icon name="person" />
+          </span>
           <div>
-            {managed ? "管理员工作区" : "个人配置空间"}
-            <small>
-              {managed
-                ? "ADMIN"
-                : localDatabase
-                  ? "LOCAL DRAFT + DATABASE"
-                  : "LOCAL DRAFT + CLOUD SYNC"}
-            </small>
+            {managed ? "管理员" : "个人工作区"}
+            <small>{managed ? "服务器配置" : "浏览器草稿"}</small>
           </div>
+          {managed ? (
+            <button
+              className="icon-button"
+              title="退出登录"
+              aria-label="退出登录"
+              onClick={logout}
+              disabled={!!busy || !ready}
+            >
+              <Icon name="logout" />
+            </button>
+          ) : (
+            adminEnabled && (
+              <Link className="admin-action" href="/admin">
+                登录
+              </Link>
+            )
+          )}
         </div>
       </aside>
       <div className="main-shell">
         <header className="topbar">
-          <div className="breadcrumb">
-            工作区 <span>/</span> <strong>{currentView.title}</strong>
-          </div>
-          <div className="top-actions">
+          <div className="heading">
+            <h1>{currentView.title}</h1>
             <span
-              className={`draft-status ${storageFailed ? "danger-text" : ""}`}
+              className={
+                "draft-status " +
+                (storageFailed
+                  ? "danger-text"
+                  : dirty && saved
+                    ? "pending"
+                    : "")
+              }
             >
               <span className="status-dot" />
-              {managed
-                ? !ready
-                  ? "正在加载"
-                  : dirty
-                    ? "修改未发布"
-                    : "已从服务器加载"
-                : !ready
-                  ? "恢复草稿中"
-                  : storageFailed
-                    ? "草稿未能保存"
-                    : "草稿自动保存"}
+              {!ready
+                ? "正在加载"
+                : storageFailed
+                  ? "草稿未能保存"
+                  : managed
+                    ? dirty
+                      ? "修改未发布"
+                      : "已同步"
+                    : saved && dirty
+                      ? "草稿待发布"
+                      : "草稿自动保存"}
             </span>
-            {managed ? (
-              <button
-                className="admin-action"
-                onClick={logout}
-                disabled={!!busy || !ready}
-              >
-                退出登录
-              </button>
-            ) : (
-              adminEnabled && (
-                <Link className="admin-action" href="/admin">
-                  管理员登录
-                </Link>
-              )
-            )}
-            <button
-              className="icon-button"
-              title="导入配置备份"
-              aria-label="导入配置备份"
-              onClick={() => fileInput.current?.click()}
-              disabled={!!busy || !ready}
-            >
-              <Icon name="upload" />
-            </button>
-            <button
-              className="icon-button"
-              title="导出配置备份"
-              aria-label="导出配置备份"
-              disabled={!!busy || !ready}
-              onClick={() => {
-                downloadFile(
-                  "routex-backup.json",
-                  JSON.stringify(
-                    { version: 1, config, saved: managed ? undefined : saved },
-                    null,
-                    2,
-                  ),
-                );
-                setMessage({
-                  text: managed
-                    ? "备份含订阅地址，请妥善保管。"
-                    : "备份已下载，包含订阅和编辑凭证，请妥善保管。",
-                });
-              }}
-            >
-              <Icon name="download" />
-            </button>
-            <input
-              className="visually-hidden"
-              type="file"
-              accept=".json,application/json"
-              ref={fileInput}
-              aria-label="选择配置备份文件"
-              onChange={(event) => {
-                void importBackup(event.target.files?.[0]);
-                event.target.value = "";
-              }}
-            />
           </div>
+          <div className="heading-actions">
+            <button
+              className="button"
+              disabled={!!busy || !ready || !activeCount}
+              aria-label="刷新节点"
+              title="刷新节点"
+              onClick={refresh}
+            >
+              <Icon
+                name="refresh"
+                className={busy === "正在刷新节点" ? "spinning" : ""}
+              />
+              <span>{busy === "正在刷新节点" ? "刷新中…" : "刷新节点"}</span>
+            </button>
+            <button
+              className="button primary"
+              disabled={
+                !!busy || !ready || !activeCount || (!!managed && !dirty)
+              }
+              onClick={() => void publish()}
+            >
+              <Icon name="send" />
+              {saved ? "发布更新" : "生成订阅"}
+            </button>
+          </div>
+
+          <details
+            className="mobile-tools"
+            onBlur={(e) => {
+              if (!e.currentTarget.contains(e.relatedTarget))
+                e.currentTarget.open = false;
+            }}
+            onKeyDown={(e) => {
+              if (e.key === "Escape") e.currentTarget.open = false;
+            }}
+            onClick={(e) => {
+              if ((e.target as Element).closest("button,a"))
+                e.currentTarget.open = false;
+            }}
+          >
+            <summary aria-label="更多操作">•••</summary>
+            <div className="panel">
+              {managed ? (
+                <button
+                  className="tool"
+                  onClick={logout}
+                  disabled={!!busy || !ready}
+                >
+                  <Icon name="logout" />
+                  退出登录
+                </button>
+              ) : (
+                adminEnabled && (
+                  <Link className="tool" href="/admin">
+                    <Icon name="person" />
+                    管理员登录
+                  </Link>
+                )
+              )}
+              {saved && (
+                <button
+                  className="tool"
+                  onClick={() => void copy(subUrl, "聚合链接")}
+                >
+                  <Icon name="copy" />
+                  复制订阅链接
+                </button>
+              )}
+              <button
+                className="tool"
+                disabled={!!busy || !ready}
+                onClick={() => fileInput.current?.click()}
+              >
+                <Icon name="upload" />
+                导入备份
+              </button>
+              <button
+                className="tool"
+                disabled={!!busy || !ready}
+                onClick={exportBackup}
+              >
+                <Icon name="download" />
+                导出备份
+              </button>
+            </div>
+          </details>
         </header>
         <main id="main">
-          {message && (
-            <div
-              role={message.error ? "alert" : "status"}
-              className={`notice ${message.error ? "error" : ""}`}
-            >
-              <Icon name={message.error ? "shield" : "check"} />
-              <span>{message.text}</span>
-              <button
-                aria-label="关闭提示"
-                className="icon-button"
-                onClick={() => setMessage(null)}
-              >
-                <Icon name="close" />
-              </button>
-            </div>
-          )}
-          <div className="page-heading">
-            <div>
-              <div className="eyebrow">
-                {currentView.en} <span> / ROUTEX</span>
-              </div>
-              <h1>
-                {currentView.title}
-                <span className="heading-dot">.</span>
-              </h1>
-              <p>
-                {view === "sources"
-                  ? "把多个订阅汇成一个入口，让每一条线路各得其所。"
-                  : view === "nodes"
-                    ? "选择喜欢的节点，为不同用途建立专属线路。"
-                    : view === "rules"
-                      ? "先写下需要特殊处理的地址，其余流量交给默认分流模板。"
-                      : "一个固定链接，让所有修改有处可达。"}
-              </p>
-            </div>
-            <div className="heading-actions">
-              <button
-                className="button"
-                disabled={!!busy || !ready || !activeCount}
-                onClick={refresh}
-              >
-                <Icon
-                  name="refresh"
-                  className={busy === "正在刷新节点" ? "spinning" : ""}
-                />
-                {busy === "正在刷新节点" ? "刷新中…" : "刷新节点"}
-              </button>
-              <button
-                className="button primary"
-                disabled={
-                  !!busy || !ready || !activeCount || (!!managed && !dirty)
-                }
-                onClick={() => void publish()}
-              >
-                <Icon name="send" />
-                {saved ? "发布更新" : "生成订阅"}
-              </button>
-            </div>
-          </div>
           {busy && (
             <div className="busy-line" role="status">
               <span className="spinner" />
@@ -845,102 +923,30 @@ export default function Workspace({
           <fieldset disabled={!!busy || !ready} className="workspace-fields">
             {view === "sources" && (
               <>
-                <section className="connection-banner">
-                  <div>
-                    <span className="pill">
-                      <span className="status-dot" /> ONE LINK. YOUR ROUTES.
-                    </span>
-                    <h2>
-                      好线路，
-                      <br />
-                      在这里<span>汇合。</span>
-                    </h2>
-                    <p>
-                      默认分流，按需定制。
-                      <br />
-                      聚合你的订阅，保留你的选择。
-                    </p>
-                    <button
-                      className="text-button"
-                      onClick={() => setView("rules")}
-                    >
-                      添加我的规则 <Icon name="arrow" />
-                    </button>
-                  </div>
-                  <div className="route-visual" aria-hidden="true">
-                    <div className="route-source source-one">
-                      <Icon name="layers" />
-                      <span>日常订阅</span>
-                      <i />
-                    </div>
-                    <div className="route-source source-two">
-                      <Icon name="spark" />
-                      <span>备用订阅</span>
-                      <i />
-                    </div>
-                    <div className="route-source source-three">
-                      <Icon name="shield" />
-                      <span>备用线路</span>
-                      <i />
-                    </div>
-                    <svg className="route-wires" viewBox="0 0 480 230">
-                      <path d="M120 40H160Q190 40 190 70V90Q190 115 220 115H340M120 115H340M120 190H160Q190 190 190 160V140Q190 115 220 115" />
-                      <path className="route-active" d="M120 115H340" />
-                    </svg>
-                    <div className="route-hub">
-                      <Icon name="route" />
-                      <small>RouteX</small>
-                    </div>
-                    <div className="route-output">
-                      <span className="status-dot" />
-                      统一订阅
-                    </div>
-                    <span className="visual-caption">
-                      MULTIPLE SOURCES → ONE SUBSCRIPTION
-                    </span>
-                  </div>
-                </section>
                 <div className="metrics">
-                  <div>
-                    <span>
-                      订阅来源 <Icon name="layers" />
-                    </span>
-                    <strong>
-                      {String(config.subscriptions.length).padStart(2, "0")}
-                    </strong>
-                    <small>{activeCount} 个已启用</small>
-                  </div>
-                  <div>
-                    <span>
-                      可选节点 <Icon name="nodes" />
-                    </span>
-                    <strong>
-                      {currentPreview ? formatNumber(nodeNames.length) : "—"}
-                    </strong>
-                    <small>
-                      {currentPreview
-                        ? "已过滤流量提示与重复项"
-                        : "刷新订阅后自动识别"}
-                    </small>
-                  </div>
-                  <div>
-                    <span>
-                      基础分流规则 <Icon name="rules" />
-                    </span>
-                    <strong>
-                      {formatNumber(currentPreview?.baseRuleCount ?? baseCount)}
-                    </strong>
-                    <small>iKuuu · {categories.length} 个策略类别</small>
-                  </div>
-                  <div>
-                    <span>
-                      专属节点组 <Icon name="spark" />
-                    </span>
-                    <strong>
-                      {String(config.groups.length).padStart(2, "0")}
-                    </strong>
-                    <small>支持手选 / 测速 / 故障转移</small>
-                  </div>
+                  {(
+                    [
+                      ["layers", "启用订阅", activeCount, "sources"],
+                      [
+                        "globe",
+                        "可用节点",
+                        currentPreview ? formatNumber(nodeNames.length) : "—",
+                        "nodes",
+                      ],
+                      ["nodes", "节点组", config.groups.length, "nodes"],
+                      ["rules", "个人规则", config.customRules.length, "rules"],
+                    ] as const
+                  ).map(([icon, label, value, page]) => (
+                    <button key={label} onClick={() => navigate(page)}>
+                      <span className="metric-icon">
+                        <Icon name={icon} />
+                      </span>
+                      <span>
+                        {label}
+                        <strong>{value}</strong>
+                      </span>
+                    </button>
+                  ))}
                 </div>
                 <section className="panel">
                   <div className="panel-heading">
@@ -951,7 +957,6 @@ export default function Workspace({
                           {config.subscriptions.length}
                         </span>
                       </h2>
-                      <p>所有订阅一起提供节点，地址怎么走由你的规则决定。</p>
                     </div>
                     <div className="button-row">
                       <button
@@ -1012,28 +1017,39 @@ export default function Workspace({
                     <div className="subscription-list">
                       {config.subscriptions.map((source, index) => {
                         const info = currentPreview?.subscriptions[index];
+                        const editing = editingSource === source.id;
+                        const name = source.label || "订阅 " + (index + 1);
                         return (
                           <article
-                            className={`subscription-row ${source.enabled === false ? "is-disabled" : ""}`}
+                            className={`subscription-row ${editing ? "editing" : ""} ${source.enabled === false ? "is-disabled" : ""}`}
                             key={source.id ?? index}
                           >
                             <div
-                              className={`source-symbol symbol-${index % 3}`}
+                              className={`source-symbol symbol-${index % 4}`}
                             >
-                              <Icon name={index === 1 ? "spark" : "layers"} />
+                              <Icon name="layers" />
                             </div>
                             <div className="subscription-main">
                               <div className="source-title">
-                                <input
-                                  aria-label={`订阅 ${index + 1} 名称`}
-                                  value={source.label ?? ""}
-                                  onChange={(event) =>
-                                    patchSource(index, {
-                                      label: event.target.value,
-                                    })
-                                  }
-                                  placeholder={`订阅 ${index + 1}`}
-                                />
+                                {editing ? (
+                                  <input
+                                    aria-label={`订阅 ${index + 1} 名称`}
+                                    value={source.label ?? ""}
+                                    onChange={(event) =>
+                                      patchSource(index, {
+                                        label: event.target.value,
+                                      })
+                                    }
+                                    placeholder={`订阅 ${index + 1}`}
+                                  />
+                                ) : (
+                                  <button
+                                    className="source-name"
+                                    onClick={() => setEditingSource(source.id!)}
+                                  >
+                                    {name}
+                                  </button>
+                                )}
                                 <span
                                   className={`state-badge ${source.enabled === false ? "neutral" : info?.status === "ok" ? "success" : info?.status === "error" ? "failed" : "neutral"}`}
                                 >
@@ -1047,25 +1063,34 @@ export default function Workspace({
                                         : "待刷新"}
                                 </span>
                               </div>
-                              <input
-                                className="subscription-url"
-                                type="password"
-                                autoComplete="off"
-                                aria-label={`订阅 ${index + 1} 地址`}
-                                placeholder="粘贴订阅链接（https://…）"
-                                value={source.url}
-                                onChange={(event) =>
-                                  patchSource(index, {
-                                    url: event.target.value.trim(),
-                                  })
-                                }
-                              />
+                              {editing ? (
+                                <input
+                                  className="subscription-url"
+                                  type="password"
+                                  autoComplete="off"
+                                  aria-label={`订阅 ${index + 1} 地址`}
+                                  placeholder="粘贴订阅链接（https://…）"
+                                  value={source.url}
+                                  onChange={(event) =>
+                                    patchSource(index, {
+                                      url: event.target.value.trim(),
+                                    })
+                                  }
+                                />
+                              ) : !source.url ? (
+                                <button
+                                  className="text-button"
+                                  onClick={() => setEditingSource(source.id!)}
+                                >
+                                  填写订阅地址
+                                </button>
+                              ) : null}
                               {info?.error && (
                                 <p className="small danger-text">
                                   {info.error}
                                 </p>
                               )}
-                              {info?.usage && (
+                              {info?.usage && info.usage.total > 0 && (
                                 <div className="usage">
                                   <span
                                     style={{
@@ -1110,9 +1135,27 @@ export default function Workspace({
                               <span />
                             </label>
                             <button
+                              className="icon-button"
+                              title={editing ? "完成" : "编辑"}
+                              aria-label={
+                                (editing ? "完成编辑订阅 " : "编辑订阅 ") +
+                                (index + 1)
+                              }
+                              onClick={() =>
+                                setEditingSource(editing ? null : source.id!)
+                              }
+                            >
+                              <Icon name={editing ? "check" : "pencil"} />
+                            </button>
+                            <button
                               className="icon-button remove-button"
                               aria-label={`删除订阅 ${index + 1}`}
                               onClick={() =>
+                                window.confirm(
+                                  "从配置移除「" +
+                                    name +
+                                    "」？请检查使用该来源的节点组。",
+                                ) &&
                                 setConfig((previous) => ({
                                   ...previous,
                                   subscriptions: previous.subscriptions.filter(
@@ -1121,7 +1164,7 @@ export default function Workspace({
                                 }))
                               }
                             >
-                              <Icon name="close" />
+                              <Icon name="trash" />
                             </button>
                           </article>
                         );
@@ -1130,32 +1173,36 @@ export default function Workspace({
                   )}
                   <div className="panel-footer">
                     <Icon name="shield" />
-                    <span>
-                      订阅地址仅用于服务端拉取；分享时请使用生成的聚合链接。
-                    </span>
+                    <span>地址默认隐藏。修改后，请刷新节点并发布更新。</span>
                     <span className="mono">CLASH / MIHOMO</span>
                   </div>
                 </section>
-                <div className="next-step">
-                  <span>订阅准备好了？继续选择节点和分流方式。</span>
-                  <button
-                    className="text-button"
-                    onClick={() => setView("nodes")}
-                  >
-                    管理节点与策略组 <Icon name="arrow" />
-                  </button>
-                </div>
+                {saved && (
+                  <div className="panel shortcut">
+                    <span className="group-icon">
+                      <Icon name="link" />
+                    </span>
+                    <div>
+                      <h3>聚合订阅</h3>
+                      <p>在 Clash 或 Mihomo 中使用，发布更新后地址不变。</p>
+                    </div>
+                    <button
+                      className="button"
+                      onClick={() => void copy(subUrl, "聚合链接")}
+                    >
+                      <Icon name="copy" />
+                      复制链接
+                    </button>
+                  </div>
+                )}
               </>
             )}
             {view === "nodes" && (
               <>
                 <section className="panel default-egress">
                   <div>
-                    <span className="eyebrow">EVERYDAY CONNECTION</span>
-                    <h2>日常上网，跟随这个出口</h2>
-                    <p>
-                      选择订阅组，会跟随组里当前的节点；也可以直接选择任意订阅的单个节点。专用地址会优先使用自己的规则。
-                    </p>
+                    <h2>默认出口</h2>
+                    <p>可选择订阅组、节点组或单个节点。个人规则优先匹配。</p>
                   </div>
                   <div>
                     <MultiTarget
@@ -1191,20 +1238,6 @@ export default function Workspace({
                     </div>
                   </div>
                 </section>
-                <div className="feature-note">
-                  <span className="feature-icon">
-                    <Icon name="spark" />
-                  </span>
-                  <div>
-                    <h3>按需建立自己的节点组</h3>
-                    <p>
-                      从任意订阅挑选节点，组成自己的线路，再为需要的地址指定出口。
-                    </p>
-                  </div>
-                  <button className="button" onClick={() => setView("rules")}>
-                    添加我的规则 <Icon name="arrow" />
-                  </button>
-                </div>
                 {!currentPreview && (
                   <div className="inline-note">
                     {preview
@@ -1274,6 +1307,11 @@ export default function Workspace({
                             aria-label={`删除节点组 ${group.name}`}
                             className="icon-button remove-button"
                             onClick={() =>
+                              window.confirm(
+                                "删除「" +
+                                  group.name +
+                                  "」？请检查使用该组的规则。",
+                              ) &&
                               setConfig((previous) => ({
                                 ...previous,
                                 groups: previous.groups.filter(
@@ -1282,7 +1320,7 @@ export default function Workspace({
                               }))
                             }
                           >
-                            <Icon name="close" />
+                            <Icon name="trash" />
                           </button>
                         </div>
                         <div className="form-grid">
@@ -1438,6 +1476,7 @@ export default function Workspace({
             )}
             {view === "rules" && (
               <RulesWorkspace
+                key={importVersion}
                 config={config}
                 setConfig={setConfig}
                 sections={sections}
@@ -1445,7 +1484,6 @@ export default function Workspace({
                 mapped={mapped}
                 onMapping={setMapping}
                 onNotice={(text, error = false) => setMessage({ text, error })}
-                onManageGroups={() => setView("nodes")}
               />
             )}
             {view === "publish" && (
@@ -1453,7 +1491,6 @@ export default function Workspace({
                 {dirty && (
                   <section className="panel publish-changes">
                     <div>
-                      <span className="eyebrow">READY TO SYNC</span>
                       <h3>本次待发布</h3>
                       <p>发布后，在 Clash 刷新原订阅链接即可应用。</p>
                     </div>
@@ -1471,12 +1508,8 @@ export default function Workspace({
                     <span className="publish-symbol">
                       <Icon name="send" />
                     </span>
-                    <span className="eyebrow">YOUR SINGLE ENTRY POINT</span>
-                    <h2>
-                      {saved
-                        ? "一条链接，持续更新。"
-                        : "让所有线路，归于一个入口。"}
-                    </h2>
+
+                    <h2>{saved ? "聚合订阅链接" : "生成聚合订阅"}</h2>
                     <p>
                       发布配置后，将聚合链接添加到 Clash。
                       <br />
@@ -1542,14 +1575,13 @@ export default function Workspace({
                     )}
                   </section>
                   <section className="panel use-guide">
-                    <span className="eyebrow">QUICK START</span>
                     <h2>在 Clash 中使用</h2>
                     <ol>
                       <li>
                         <span>01</span>
                         <div>
                           <strong>复制聚合链接</strong>
-                          <p>发布后，复制左侧生成的订阅地址。</p>
+                          <p>发布后，复制生成的订阅地址。</p>
                         </div>
                       </li>
                       <li>
@@ -1681,17 +1713,6 @@ export default function Workspace({
               </ul>
             </details>
           )}
-          <footer className="page-footer">
-            <span>
-              RouteX <span className="muted">/</span> Make every route yours.
-            </span>
-            <span>
-              {managed
-                ? "管理员 · 发布后同步"
-                : `本地草稿 · ${storageLabel}同步`}{" "}
-              <span className="status-dot" />
-            </span>
-          </footer>
         </main>
       </div>
     </div>

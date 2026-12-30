@@ -1,6 +1,12 @@
 "use client";
 
-import { useEffect, useState, type Dispatch, type SetStateAction } from "react";
+import {
+  useEffect,
+  useRef,
+  useState,
+  type Dispatch,
+  type SetStateAction,
+} from "react";
 import type { AppConfig, CustomRule } from "@/lib/types";
 import { MAIN_GROUP } from "@/lib/policies";
 import {
@@ -15,6 +21,7 @@ import {
   Icon,
   MultiTarget,
   TargetOptions,
+  Sheet,
   type TargetSection,
 } from "./ui";
 
@@ -33,7 +40,6 @@ type Props = {
   mapped: (category: string) => string[];
   onMapping: (category: string, targets: string[]) => void;
   onNotice: (text: string, error?: boolean) => void;
-  onManageGroups: () => void;
 };
 
 function BaseRuleBrowser({
@@ -81,10 +87,7 @@ function BaseRuleBrowser({
       <div className="panel-heading">
         <div>
           <h2>默认规则明细</h2>
-          <p>
-            参考 iKuuu
-            的分流模板。选中一条规则的出口，会在「我的规则」里添加优先覆盖。
-          </p>
+          <p>选择新出口后，系统会在「我的规则」顶部添加覆盖规则。</p>
         </div>
         <span className="state-badge">
           {data?.total.toLocaleString() ?? "…"} 条
@@ -94,6 +97,7 @@ function BaseRuleBrowser({
         <Icon name="search" />
         <input
           aria-label="搜索默认规则"
+          type="search"
           placeholder="搜索域名、IP 或类别，例如 github.com"
           value={query}
           onChange={(event) => {
@@ -132,7 +136,7 @@ function BaseRuleBrowser({
                   </small>
                 </div>
                 {rule.type === "MATCH" ? (
-                  <span className="muted small">在下方分类策略调整</span>
+                  <span className="muted small">请到「分类策略」调整</span>
                 ) : (
                   <select
                     aria-label={`覆盖规则 ${rule.value}`}
@@ -193,6 +197,642 @@ function BaseRuleBrowser({
   );
 }
 
+const targetLabel = (value: string) =>
+  value === "DIRECT" ? "直连" : value === "REJECT" ? "拦截" : value;
+function retarget(rule: CustomRule, group: string) {
+  return {
+    ...rule,
+    group,
+    value: rule.type === "RAW" ? retargetRaw(rule.value, group) : rule.value,
+  };
+}
+function TargetList({
+  sections,
+  current,
+  choose,
+}: {
+  sections: TargetSection[];
+  current: string;
+  choose: (value: string) => void;
+}) {
+  const [query, setQuery] = useState("");
+  const results = sections
+    .map((section) => ({
+      ...section,
+      values: section.values.filter((value) =>
+        (value + targetLabel(value))
+          .toLowerCase()
+          .includes(query.trim().toLowerCase()),
+      ),
+    }))
+    .filter((s) => s.values.length);
+  return (
+    <>
+      <div className="search-input">
+        <Icon name="search" />
+        <input
+          type="search"
+          autoFocus
+          placeholder="搜索策略组、订阅或节点"
+          aria-label="查找出口"
+          value={query}
+          onChange={(e) => setQuery(e.target.value)}
+        />
+      </div>
+      <div className="exit-list">
+        {results.map((section) => (
+          <div key={section.label}>
+            <h3>{section.label}</h3>
+            {section.values.map((value) => (
+              <button
+                key={value}
+                aria-pressed={current === value}
+                onClick={() => choose(value)}
+              >
+                {targetLabel(value)}
+                {current === value && <Icon name="check" />}
+              </button>
+            ))}
+          </div>
+        ))}
+        {!results.length && <p>没有匹配的出口</p>}
+      </div>
+    </>
+  );
+}
+function RuleEditor({
+  rule,
+  index,
+  total,
+  sections,
+  onClose,
+  onSave,
+  onDelete,
+}: {
+  rule?: CustomRule;
+  index: number;
+  total: number;
+  sections: TargetSection[];
+  onClose: () => void;
+  onSave: (rules: CustomRule[], position: number) => void;
+  onDelete: () => void;
+}) {
+  const [mode, setMode] = useState(rule ? "manual" : "quick");
+  const [draft, setDraft] = useState<CustomRule>(
+    rule ?? {
+      type: "DOMAIN-SUFFIX",
+      value: "",
+      note: "",
+      group: "DIRECT",
+      enabled: true,
+    },
+  );
+  const [position, setPosition] = useState(String(index + 1));
+  const [error, setError] = useState("");
+  const [choosing, setChoosing] = useState(false);
+  const quick = mode === "quick";
+  const choose = (group: string) => {
+    setDraft(quick ? { ...draft, group } : retarget(draft, group));
+    setChoosing(false);
+  };
+  const save = () => {
+    try {
+      if (!draft.value.trim()) throw new Error("请填写需要匹配的地址或规则");
+      if (
+        rule &&
+        (!Number.isInteger(Number(position)) ||
+          Number(position) < 1 ||
+          Number(position) > total)
+      )
+        throw new Error("请输入 1 到 " + total + " 之间的优先级");
+      const additions = quick
+        ? addressRules(draft.value, draft.group, draft.note)
+        : [draft];
+      onSave(additions, Number(position) - 1);
+    } catch (e) {
+      setError((e as Error).message);
+    }
+  };
+  return (
+    <Sheet
+      title={choosing ? "选择出口" : rule ? "编辑规则" : "添加规则"}
+      onClose={choosing ? () => setChoosing(false) : onClose}
+    >
+      {choosing ? (
+        <>
+          <TargetList
+            sections={sections}
+            current={draft.group}
+            choose={choose}
+          />
+          <button className="button" onClick={() => setChoosing(false)}>
+            返回编辑
+          </button>
+        </>
+      ) : (
+        <>
+          {!rule && (
+            <div className="segments">
+              <button
+                aria-pressed={quick}
+                onClick={() => {
+                  setMode("quick");
+                  setError("");
+                }}
+              >
+                快速添加
+              </button>
+              <button
+                aria-pressed={!quick}
+                onClick={() => {
+                  setMode("manual");
+                  setError("");
+                }}
+              >
+                手动配置
+              </button>
+            </div>
+          )}
+          {!quick && (
+            <div className="form-grid">
+              <Field label="匹配方式">
+                <select
+                  value={draft.type}
+                  onChange={(e) =>
+                    setDraft({
+                      ...draft,
+                      type: e.target.value as CustomRule["type"],
+                    })
+                  }
+                >
+                  {TYPES.map(([value, label]) => (
+                    <option key={value} value={value}>
+                      {label}
+                    </option>
+                  ))}
+                </select>
+              </Field>
+              {rule && (
+                <Field label={"优先级（1 – " + total + "）"}>
+                  <input
+                    type="number"
+                    min={1}
+                    max={total}
+                    value={position}
+                    onChange={(e) => setPosition(e.target.value)}
+                  />
+                </Field>
+              )}
+            </div>
+          )}
+          <Field
+            label={
+              quick
+                ? "域名、网址或 IP"
+                : draft.type === "RAW"
+                  ? "完整规则"
+                  : "匹配内容"
+            }
+            hint={
+              quick
+                ? "每行一个，自动识别域名和 IP。只保留主机地址，相同规则将更新并置顶。"
+                : draft.type === "RAW"
+                  ? "每行一条，实际出口以规则内容为准。切换出口将应用到全部行。"
+                  : "每行一项，按上方匹配方式处理。"
+            }
+          >
+            <textarea
+              autoFocus
+              spellCheck={false}
+              rows={4}
+              value={draft.value}
+              onChange={(e) => {
+                setError("");
+                setDraft({ ...draft, value: e.target.value });
+              }}
+              placeholder={
+                quick
+                  ? "example.com\n192.168.0.0/16"
+                  : draft.type === "RAW"
+                    ? "DOMAIN,example.com,DIRECT"
+                    : "example.com"
+              }
+            />
+          </Field>
+          <div className="field">
+            <span>使用出口</span>
+            <div className="purpose">
+              {["DIRECT", "REJECT"].map((value) => (
+                <button
+                  key={value}
+                  aria-pressed={draft.group === value}
+                  onClick={() => choose(value)}
+                >
+                  <Icon name={value === "DIRECT" ? "bolt" : "ban"} />
+                  {targetLabel(value)}
+                </button>
+              ))}
+              <button
+                aria-pressed={!["DIRECT", "REJECT"].includes(draft.group)}
+                onClick={() => setChoosing(true)}
+              >
+                <Icon name="nodes" />
+                <span>
+                  {["DIRECT", "REJECT"].includes(draft.group)
+                    ? "指定出口"
+                    : draft.group}
+                </span>
+                <Icon name="down" />
+              </button>
+            </div>
+          </div>
+          <Field label="备注（选填）">
+            <input
+              value={draft.note ?? ""}
+              maxLength={200}
+              onChange={(e) => setDraft({ ...draft, note: e.target.value })}
+              placeholder="例如 公司内网"
+            />
+          </Field>
+          {error && (
+            <p role="alert" className="danger-text">
+              {error}
+            </p>
+          )}
+          <div className="sheet-actions">
+            {rule && (
+              <button className="text-button danger-text" onClick={onDelete}>
+                <Icon name="trash" />
+                删除规则
+              </button>
+            )}
+            <button className="button" onClick={onClose}>
+              取消
+            </button>
+            <button className="button primary" onClick={save}>
+              {rule ? "保存修改" : "添加到顶部"}
+            </button>
+          </div>
+        </>
+      )}
+    </Sheet>
+  );
+}
+
+function PersonalRules({
+  config,
+  setConfig,
+  sections,
+  onNotice,
+}: Pick<Props, "config" | "setConfig" | "sections" | "onNotice">) {
+  const rules = config.customRules;
+  const [query, setQuery] = useState("");
+  const [state, setState] = useState("");
+  const [exit, setExit] = useState("");
+  const [selected, setSelected] = useState<number[]>([]);
+  const [editing, setEditing] = useState<number | null>(null);
+  const [targets, setTargets] = useState<number[]>([]);
+  const [undo, setUndo] = useState<CustomRule[] | null>(null);
+  const input = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    const focus = (e: KeyboardEvent) => {
+      if (
+        (e.metaKey || e.ctrlKey) &&
+        e.key.toLowerCase() === "k" &&
+        !document.querySelector("dialog[open]")
+      ) {
+        e.preventDefault();
+        input.current?.select();
+        input.current?.focus();
+      }
+    };
+    window.addEventListener("keydown", focus);
+    return () => window.removeEventListener("keydown", focus);
+  }, []);
+  const matches = rules
+    .map((rule, index) => ({ rule, index }))
+    .filter(
+      ({ rule }) =>
+        (!state || (state === "off") === (rule.enabled === false)) &&
+        (!exit || exit === rule.group) &&
+        [
+          rule.value,
+          rule.note,
+          rule.group,
+          targetLabel(rule.group),
+          rule.type,
+          TYPES.find((t) => t[0] === rule.type)?.[1],
+        ]
+          .join(" ")
+          .toLowerCase()
+          .includes(query.trim().toLowerCase()),
+    );
+  const reset = () => {
+    setQuery("");
+    setState("");
+    setExit("");
+    setSelected([]);
+  };
+  const commit = (next: CustomRule[]) => {
+    setUndo(rules);
+    setSelected([]);
+    if (!next.some((r) => r.group === exit)) setExit("");
+    setConfig((prev) => ({ ...prev, customRules: next }));
+  };
+  const change = (ids: number[], action: (rule: CustomRule) => CustomRule) => {
+    const set = new Set(ids);
+    commit(rules.map((r, i) => (set.has(i) ? action(r) : r)));
+  };
+  const remove = (ids: number[]) => {
+    if (
+      !window.confirm(
+        "删除选中的 " + ids.length + " 条规则？发布后将不再匹配这些规则。",
+      )
+    )
+      return;
+    const set = new Set(ids);
+    commit(rules.filter((_, i) => !set.has(i)));
+    setEditing(null);
+  };
+  const save = (additions: CustomRule[], position: number) => {
+    let next: CustomRule[];
+    if (editing === -1) {
+      next = prependRules(config, additions).customRules;
+      if (next.length > 2000) throw new Error("个人规则最多支持 2,000 条");
+      reset();
+    } else if (editing !== null) {
+      next = rules.slice();
+      next.splice(editing, 1);
+      next.splice(position, 0, additions[0]);
+    } else return;
+    commit(next);
+    setEditing(null);
+    onNotice(
+      editing === -1
+        ? "已添加到顶部，发布后生效。"
+        : "修改已保留，发布后生效。",
+    );
+  };
+  const chosen = new Set(selected);
+  const all = matches.length > 0 && matches.every((m) => chosen.has(m.index));
+  const enabled = rules.filter((r) => r.enabled !== false).length;
+  const filterActive = !!(query || state || exit);
+  return (
+    <>
+      <section className="panel personal">
+        <div className="rule-tools">
+          <div className="search-input">
+            <Icon name="search" />
+            <input
+              ref={input}
+              type="search"
+              aria-label="搜索我的规则"
+              value={query}
+              onChange={(e) => {
+                setQuery(e.target.value);
+                setSelected([]);
+              }}
+              placeholder="搜索地址、备注或出口"
+            />
+            {!query && <kbd>⌘ K</kbd>}
+          </div>
+          <select
+            aria-label="按出口筛选"
+            value={exit}
+            onChange={(e) => {
+              setExit(e.target.value);
+              setSelected([]);
+            }}
+          >
+            <option value="">全部出口</option>
+            {[...new Set(rules.map((r) => r.group))]
+              .filter(Boolean)
+              .map((value) => (
+                <option key={value} value={value}>
+                  {targetLabel(value)}
+                </option>
+              ))}
+          </select>
+          <select
+            aria-label="按状态筛选"
+            value={state}
+            onChange={(e) => {
+              setState(e.target.value);
+              setSelected([]);
+            }}
+          >
+            <option value="">全部状态</option>
+            <option value="on">已启用</option>
+            <option value="off">已暂停</option>
+          </select>
+          <button className="button primary" onClick={() => setEditing(-1)}>
+            <Icon name="plus" />
+            添加规则
+          </button>
+        </div>
+        <div className="rules-meta">
+          {selected.length ? (
+            <>
+              <b>已选 {selected.length} 条</b>
+              <button onClick={() => setTargets(selected)}>改出口</button>
+              <button
+                onClick={() =>
+                  change(selected, (r) => ({ ...r, enabled: true }))
+                }
+              >
+                启用
+              </button>
+              <button
+                onClick={() =>
+                  change(selected, (r) => ({ ...r, enabled: false }))
+                }
+              >
+                暂停
+              </button>
+              <button className="danger-text" onClick={() => remove(selected)}>
+                删除
+              </button>
+              <button onClick={() => setSelected([])}>取消</button>
+            </>
+          ) : (
+            <>
+              <span>
+                {filterActive
+                  ? "找到 " + matches.length + " 条"
+                  : "启用 " +
+                    enabled +
+                    " 条 · 暂停 " +
+                    (rules.length - enabled) +
+                    " 条"}
+              </span>
+              {filterActive ? (
+                <button onClick={reset}>清除筛选</button>
+              ) : (
+                <span>按优先级从上到下匹配，首条命中生效</span>
+              )}
+              {undo && (
+                <button
+                  className="undo"
+                  onClick={() => {
+                    commit(undo);
+                    setUndo(null);
+                    reset();
+                  }}
+                >
+                  撤销上一步
+                </button>
+              )}
+            </>
+          )}
+        </div>
+        <div className="rule-line labels">
+          <input
+            type="checkbox"
+            aria-label="全选匹配规则"
+            checked={all}
+            disabled={!matches.length}
+            ref={(el) => {
+              if (el) el.indeterminate = !!selected.length && !all;
+            }}
+            onChange={() => setSelected(all ? [] : matches.map((m) => m.index))}
+          />
+          <span>顺序</span>
+          <span>匹配地址 / 备注</span>
+          <span className="type-column">匹配方式</span>
+          <span>出口</span>
+          <span>启用</span>
+          <span />
+        </div>
+        {matches.map(({ rule, index }) => {
+          const paused = rule.enabled === false;
+          const lines = rule.value.trim().split(/\r?\n/).filter(Boolean);
+          const kind =
+            rule.group === "DIRECT"
+              ? "direct"
+              : rule.group === "REJECT"
+                ? "reject"
+                : "custom";
+          return (
+            <article
+              className={
+                "rule-line item" +
+                (paused ? " paused" : "") +
+                (chosen.has(index) ? " checked" : "")
+              }
+              key={index}
+            >
+              <input
+                type="checkbox"
+                checked={chosen.has(index)}
+                aria-label={"选择规则 " + (index + 1)}
+                onChange={() =>
+                  setSelected(
+                    chosen.has(index)
+                      ? selected.filter((n) => n !== index)
+                      : [...selected, index],
+                  )
+                }
+              />
+              <button
+                className="order"
+                title="修改优先级"
+                onClick={() => setEditing(index)}
+              >
+                {String(index + 1).padStart(2, "0")}
+              </button>
+              <button className="rule-title" onClick={() => setEditing(index)}>
+                <strong>
+                  {lines[0] || "未填写内容"}
+                  {lines.length > 1 && " +" + (lines.length - 1)}
+                </strong>
+                {rule.note && <small>{rule.note}</small>}
+              </button>
+              <span className="type-column">
+                {TYPES.find((t) => t[0] === rule.type)?.[1]}
+              </span>
+              <button
+                className={"exit " + kind}
+                aria-label={"规则 " + (index + 1) + " 出口"}
+                title={rule.group}
+                onClick={() => setTargets([index])}
+              >
+                <Icon
+                  name={
+                    kind === "direct"
+                      ? "bolt"
+                      : kind === "reject"
+                        ? "ban"
+                        : "nodes"
+                  }
+                />
+                <span>{targetLabel(rule.group) || "指定出口"}</span>
+                <Icon name="down" />
+              </button>
+              <label className="switch">
+                <input
+                  type="checkbox"
+                  aria-label={"启用规则 " + (index + 1)}
+                  checked={!paused}
+                  onChange={() =>
+                    change([index], (r) => ({ ...r, enabled: paused }))
+                  }
+                />
+                <span />
+              </label>
+              <button
+                className="icon-button edit"
+                aria-label={"编辑规则 " + (index + 1)}
+                onClick={() => setEditing(index)}
+              >
+                <Icon name="pencil" />
+              </button>
+            </article>
+          );
+        })}
+        {!matches.length && (
+          <Empty
+            title={rules.length ? "没有符合条件的规则" : "还没有个人规则"}
+            description={
+              rules.length
+                ? "换个关键词或清除筛选条件。"
+                : "默认模板已生效。添加规则后，指定的地址会优先使用你选择的出口。"
+            }
+          />
+        )}
+      </section>
+      {editing !== null && (
+        <RuleEditor
+          rule={rules[editing]}
+          index={editing}
+          total={rules.length}
+          sections={sections}
+          onClose={() => setEditing(null)}
+          onSave={save}
+          onDelete={() => remove([editing])}
+        />
+      )}
+      {!!targets.length && (
+        <Sheet
+          title={
+            targets.length === 1
+              ? "更改出口"
+              : "更改 " + targets.length + " 条规则的出口"
+          }
+          onClose={() => setTargets([])}
+        >
+          <TargetList
+            sections={sections}
+            current={targets.length === 1 ? rules[targets[0]].group : ""}
+            choose={(value) => {
+              change(targets, (r) => retarget(r, value));
+              setTargets([]);
+            }}
+          />
+        </Sheet>
+      )}
+    </>
+  );
+}
 export default function RulesWorkspace({
   config,
   setConfig,
@@ -201,488 +841,110 @@ export default function RulesWorkspace({
   mapped,
   onMapping,
   onNotice,
-  onManageGroups,
 }: Props) {
-  const [tab, setTab] = useState<"mine" | "base">("mine");
-  const [purpose, setPurpose] = useState<"direct" | "custom" | "reject">(
-    "direct",
-  );
-  const [addresses, setAddresses] = useState("");
-  const [note, setNote] = useState("");
-  const [target, setTarget] = useState(MAIN_GROUP);
-  const [query, setQuery] = useState("");
+  const [tab, setTab] = useState(0);
   const [categoryQuery, setCategoryQuery] = useState("");
   const allSections = [
     ...sections,
     {
       label: "默认分类策略",
-      values: Object.keys(counts).filter((category) => category !== MAIN_GROUP),
+      values: Object.keys(counts).filter((c) => c !== MAIN_GROUP),
     },
   ];
-  const patch = (index: number, next: Partial<CustomRule>) =>
-    setConfig((previous) => ({
-      ...previous,
-      customRules: previous.customRules.map((rule, i) =>
-        i === index ? { ...rule, ...next } : rule,
-      ),
-    }));
-  const move = (index: number, direction: number) =>
-    setConfig((previous) => {
-      const rules = [...previous.customRules];
-      [rules[index], rules[index + direction]] = [
-        rules[index + direction],
-        rules[index],
-      ];
-      return { ...previous, customRules: rules };
-    });
-  const add = () => {
-    try {
-      const name =
-        purpose === "direct"
-          ? "DIRECT"
-          : purpose === "reject"
-            ? "REJECT"
-            : target;
-      const additions = addressRules(addresses, name, note);
-      const next = prependRules(config, additions);
-      if (next.customRules.length > 2000)
-        throw new Error("个人规则最多支持 2,000 条");
-      setConfig(next);
-      setAddresses("");
-      setNote("");
-      setQuery("");
-      onNotice(
-        `已添加 ${additions.length} 条优先规则 → ${name === "DIRECT" ? "直连" : name === "REJECT" ? "拦截" : name}。发布后，在 Clash 刷新原订阅即可。`,
-      );
-    } catch (error) {
-      onNotice((error as Error).message, true);
-    }
-  };
   return (
-    <div className="routing-workspace">
-      <div className="routing-flow" aria-label="规则匹配顺序">
-        <span>
-          <b>01</b> 我的规则优先
-        </span>
-        <Icon name="arrow" />
-        <span>
-          <b>02</b> 默认分流模板
-        </span>
-        <Icon name="arrow" />
-        <span>
-          <b>03</b> 未匹配流量使用兜底策略
-        </span>
+    <div className="routing">
+      <div className="segments" aria-label="规则视图">
+        {["我的规则", "分类策略", "默认规则"].map((label, i) => (
+          <button
+            key={label}
+            aria-pressed={tab === i}
+            onClick={() => setTab(i)}
+          >
+            {label}
+            {i === 0 && <span>{config.customRules.length}</span>}
+          </button>
+        ))}
       </div>
-      <div
-        className="routing-tabs"
-        role="tablist"
-        aria-label="规则视图"
-        onKeyDown={(event) => {
-          if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key))
-            return;
-          event.preventDefault();
-          const next =
-            event.key === "Home"
-              ? "mine"
-              : event.key === "End"
-                ? "base"
-                : tab === "mine"
-                  ? "base"
-                  : "mine";
-          setTab(next);
-          event.currentTarget
-            .querySelector<HTMLButtonElement>(`[data-tab="${next}"]`)
-            ?.focus();
-        }}
-      >
-        <button
-          role="tab"
-          id="rules-tab-mine"
-          data-tab="mine"
-          aria-controls="rules-panel-mine"
-          tabIndex={tab === "mine" ? 0 : -1}
-          aria-selected={tab === "mine"}
-          onClick={() => setTab("mine")}
-        >
-          我的规则 <span>{config.customRules.length}</span>
-        </button>
-        <button
-          role="tab"
-          id="rules-tab-base"
-          data-tab="base"
-          aria-controls="rules-panel-base"
-          tabIndex={tab === "base" ? 0 : -1}
-          aria-selected={tab === "base"}
-          onClick={() => setTab("base")}
-        >
-          默认规则与分类
-        </button>
-      </div>
-      {tab === "mine" ? (
-        <div
-          className="routing-workspace"
-          role="tabpanel"
-          id="rules-panel-mine"
-          aria-labelledby="rules-tab-mine"
-        >
-          <section className="panel quick-route">
-            <div className="panel-heading">
-              <div>
-                <span className="eyebrow">WHERE SHOULD THIS ADDRESS GO?</span>
-                <h2>这个地址，走哪条线路？</h2>
-                <p>
-                  粘贴网址、域名或
-                  IP，每行一个。连接地址只保留主机，不保存账号、密码和路径。
-                </p>
-              </div>
-              <Icon name="route" />
-            </div>
-            <div className="route-purpose" aria-label="快捷分流方式">
-              <button
-                className={purpose === "direct" ? "selected" : ""}
-                aria-pressed={purpose === "direct"}
-                onClick={() => setPurpose("direct")}
-              >
-                <Icon name="shield" />
-                <strong>直接连接</strong>
-                <small>内网、国内网站、不需要代理</small>
-              </button>
-
-              <button
-                className={purpose === "custom" ? "selected" : ""}
-                aria-pressed={purpose === "custom"}
-                onClick={() => setPurpose("custom")}
-              >
-                <Icon name="route" />
-                <strong>指定出口</strong>
-                <small>指定节点、节点组或订阅组</small>
-              </button>
-              <button
-                className={purpose === "reject" ? "selected" : ""}
-                aria-pressed={purpose === "reject"}
-                onClick={() => setPurpose("reject")}
-              >
-                <Icon name="close" />
-                <strong>拦截连接</strong>
-                <small>阻止访问指定地址</small>
-              </button>
-            </div>
-            <div className="quick-route-fields">
-              <Field label="需要分流的地址">
-                <textarea
-                  aria-label="快捷分流地址"
-                  rows={4}
-                  value={addresses}
-                  onChange={(event) => setAddresses(event.target.value)}
-                  placeholder={
-                    "https://example.com\n192.168.0.0/16\n*.internal.example.com"
-                  }
-                  spellCheck={false}
-                />
-              </Field>
-              <div>
-                <Field label="备注（选填）">
-                  <input
-                    aria-label="快捷规则备注"
-                    value={note}
-                    maxLength={200}
-                    onChange={(event) => setNote(event.target.value)}
-                    placeholder="例如：公司内网、临时分流"
-                  />
-                </Field>
-                {purpose === "custom" ? (
-                  <Field label="使用的出口">
-                    <select
-                      aria-label="快捷规则出口"
-                      value={target}
-                      onChange={(event) => setTarget(event.target.value)}
-                    >
-                      <TargetOptions sections={allSections} current={target} />
-                    </select>
-                  </Field>
-                ) : (
-                  <p className="route-hint">
-                    {purpose === "direct"
-                      ? "这些地址优先直连，其余网站仍按原有规则分流。"
-                      : "这些地址会被拒绝连接，其余网站仍按原有规则分流。"}
-                  </p>
-                )}
-                <button
-                  className="button primary"
-                  onClick={add}
-                  disabled={!addresses.trim()}
-                >
-                  <Icon name="plus" />
-                  添加到我的规则
-                </button>
-              </div>
-            </div>
-            {purpose === "custom" && (
-              <button className="text-button" onClick={onManageGroups}>
-                管理我的节点组 <Icon name="arrow" />
-              </button>
-            )}
-          </section>
-          <section className="panel custom-panel">
-            <div className="panel-heading">
-              <div>
-                <h2>
-                  我的规则 <span className="state-badge warm">优先匹配</span>
-                </h2>
-                <p>
-                  从上到下，第一条匹配生效。临时不用的规则可以暂停，之后再启用。
-                </p>
-              </div>
-              <button
-                className="button small-button"
-                disabled={config.customRules.length >= 2000}
-                onClick={() => {
-                  setQuery("");
-                  setConfig((previous) => ({
-                    ...previous,
-                    customRules: [
-                      {
-                        type: "DOMAIN-SUFFIX",
-                        value: "",
-                        group: MAIN_GROUP,
-                        note: "",
-                        enabled: true,
-                      },
-                      ...previous.customRules,
-                    ],
-                  }));
-                }}
-              >
-                <Icon name="plus" />
-                手动添加规则
-              </button>
-            </div>
-            {!!config.customRules.length && (
-              <div className="search-input">
-                <Icon name="search" />
-                <input
-                  aria-label="搜索我的规则"
-                  placeholder="搜索地址、备注或出口…"
-                  value={query}
-                  onChange={(event) => setQuery(event.target.value)}
-                />
-              </div>
-            )}
-            {config.customRules
-              .map((rule, index) => ({ rule, index }))
-              .filter(({ rule }) =>
-                `${rule.note ?? ""} ${rule.value} ${rule.group}`
-                  .toLowerCase()
-                  .includes(query.toLowerCase()),
-              )
-              .map(({ rule, index }) => (
-                <article
-                  className={`custom-rule personal-rule ${rule.enabled === false ? "rule-paused" : ""}`}
-                  key={index}
-                >
-                  <div className="rule-index">
-                    {String(index + 1).padStart(2, "0")}
-                    <button
-                      className="text-button"
-                      aria-label={`上移规则 ${index + 1}`}
-                      disabled={index === 0}
-                      onClick={() => move(index, -1)}
-                    >
-                      ↑
-                    </button>
-                    <button
-                      className="text-button"
-                      aria-label={`下移规则 ${index + 1}`}
-                      disabled={index === config.customRules.length - 1}
-                      onClick={() => move(index, 1)}
-                    >
-                      ↓
-                    </button>
-                  </div>
-                  <div className="custom-rule-fields">
-                    <div className="personal-rule-heading">
-                      <input
-                        aria-label={`规则 ${index + 1} 备注`}
-                        placeholder="给这条规则加个备注…"
-                        maxLength={200}
-                        value={rule.note ?? ""}
-                        onChange={(event) =>
-                          patch(index, { note: event.target.value })
-                        }
-                      />
-                      <label className="rule-enabled">
-                        <input
-                          type="checkbox"
-                          aria-label={`启用规则 ${index + 1}`}
-                          checked={rule.enabled !== false}
-                          onChange={(event) =>
-                            patch(index, { enabled: event.target.checked })
-                          }
-                        />
-                        {rule.enabled === false ? "已暂停" : "已启用"}
-                      </label>
-                    </div>
-                    <div className="form-grid">
-                      <Field label="匹配方式">
-                        <select
-                          aria-label={`规则 ${index + 1} 匹配方式`}
-                          value={rule.type}
-                          onChange={(event) =>
-                            patch(index, {
-                              type: event.target.value as CustomRule["type"],
-                            })
-                          }
-                        >
-                          {TYPES.map(([value, label]) => (
-                            <option key={value} value={value}>
-                              {label}
-                            </option>
-                          ))}
-                        </select>
-                      </Field>
-                      <Field label="使用的出口">
-                        <select
-                          aria-label={`规则 ${index + 1} 出口`}
-                          value={rule.group}
-                          onChange={(event) =>
-                            patch(index, {
-                              group: event.target.value,
-                              ...(rule.type === "RAW"
-                                ? {
-                                    value: retargetRaw(
-                                      rule.value,
-                                      event.target.value,
-                                    ),
-                                  }
-                                : {}),
-                            })
-                          }
-                        >
-                          <TargetOptions
-                            sections={allSections}
-                            current={rule.group}
-                          />
-                        </select>
-                      </Field>
-                    </div>
-                    <Field
-                      label={
-                        rule.type === "RAW"
-                          ? "完整规则 · 每行一条"
-                          : "匹配地址 · 每行一项"
-                      }
-                    >
-                      <textarea
-                        aria-label={`规则 ${index + 1} 内容`}
-                        value={rule.value}
-                        rows={Math.min(
-                          4,
-                          Math.max(2, rule.value.split("\n").length),
-                        )}
-                        onChange={(event) =>
-                          patch(index, { value: event.target.value })
-                        }
-                        spellCheck={false}
-                      />
-                    </Field>
-                  </div>
-                  <button
-                    className="icon-button remove-button"
-                    aria-label={`删除规则 ${index + 1}`}
-                    onClick={() =>
-                      setConfig((previous) => ({
-                        ...previous,
-                        customRules: previous.customRules.filter(
-                          (_, i) => i !== index,
-                        ),
-                      }))
-                    }
-                  >
-                    <Icon name="close" />
-                  </button>
-                </article>
-              ))}
-            {!config.customRules.length && (
-              <Empty
-                title="默认规则已经就绪"
-                description="目前全部流量按 iKuuu 模板分流。遇到需要特殊处理的地址，再添加个人规则。"
-              />
-            )}
-          </section>
-        </div>
+      {tab === 0 ? (
+        <PersonalRules
+          config={config}
+          setConfig={setConfig}
+          sections={allSections}
+          onNotice={onNotice}
+        />
+      ) : tab === 2 ? (
+        <BaseRuleBrowser
+          config={config}
+          setConfig={setConfig}
+          sections={allSections}
+          onNotice={onNotice}
+        />
       ) : (
-        <div
-          className="routing-workspace"
-          role="tabpanel"
-          id="rules-panel-base"
-          aria-labelledby="rules-tab-base"
-        >
-          <BaseRuleBrowser
-            config={config}
-            setConfig={setConfig}
-            sections={allSections}
-            onNotice={onNotice}
-          />
-          <section className="panel">
-            <div className="panel-heading">
-              <div>
-                <h2>按类别统一调整</h2>
-                <p>
-                  日常出口可以保留订阅组，也可以选择具体节点。第一项是默认目标。
-                </p>
-              </div>
-              <button
-                className="button small-button"
-                onClick={() => {
-                  setConfig((previous) => ({ ...previous, ruleMapping: [] }));
-                  onNotice("分类策略已恢复默认，个人规则保留。");
-                }}
-              >
-                恢复分类默认值
-              </button>
+        <section className="panel">
+          <div className="panel-heading">
+            <div>
+              <h2>按类别统一调整</h2>
+              <p>
+                日常出口可以保留订阅组，也可以选择具体节点。第一项是默认目标。
+              </p>
             </div>
-            <div className="search-input">
-              <Icon name="search" />
-              <input
-                aria-label="搜索规则类别"
-                placeholder="搜索类别，例如 Steam、国内…"
-                value={categoryQuery}
-                onChange={(event) => setCategoryQuery(event.target.value)}
-              />
-            </div>
-            {Object.keys(counts)
-              .filter((category) =>
-                category.toLowerCase().includes(categoryQuery.toLowerCase()),
-              )
-              .map((category) => (
-                <div className="rule-row" key={category}>
-                  <div>
-                    <strong>{category}</strong>
-                    <small>
-                      {config.ruleMapping.some(
-                        (entry) => entry.category === category,
-                      )
-                        ? "已自定义"
-                        : "模板默认策略"}
-                    </small>
-                  </div>
-                  <span className="mono muted">
-                    {counts[category].toLocaleString()}
-                  </span>
-                  <MultiTarget
-                    selected={mapped(category)}
-                    sections={sections.map((section) => ({
-                      ...section,
-                      values: section.values.filter(
-                        (value) => value !== category,
-                      ),
-                    }))}
-                    onChange={(targets) => onMapping(category, targets)}
-                  />
+            <button
+              className="button small-button"
+              onClick={() => {
+                if (
+                  !window.confirm(
+                    "重置全部分类策略和日常出口？个人规则将保留。",
+                  )
+                )
+                  return;
+                setConfig((previous) => ({ ...previous, ruleMapping: [] }));
+                onNotice("分类策略已恢复默认，个人规则保留。");
+              }}
+            >
+              恢复分类默认值
+            </button>
+          </div>
+          <div className="search-input">
+            <Icon name="search" />
+            <input
+              aria-label="搜索规则类别"
+              placeholder="搜索类别，例如 Steam、国内…"
+              value={categoryQuery}
+              onChange={(event) => setCategoryQuery(event.target.value)}
+            />
+          </div>
+          {Object.keys(counts)
+            .filter((category) =>
+              category.toLowerCase().includes(categoryQuery.toLowerCase()),
+            )
+            .map((category) => (
+              <div className="rule-row" key={category}>
+                <div>
+                  <strong>{category}</strong>
+                  <small>
+                    {config.ruleMapping.some(
+                      (entry) => entry.category === category,
+                    )
+                      ? "已自定义"
+                      : "模板默认策略"}
+                  </small>
                 </div>
-              ))}
-          </section>
-        </div>
+                <span className="mono muted">
+                  {counts[category].toLocaleString()}
+                </span>
+                <MultiTarget
+                  selected={mapped(category)}
+                  sections={sections.map((section) => ({
+                    ...section,
+                    values: section.values.filter(
+                      (value) => value !== category,
+                    ),
+                  }))}
+                  onChange={(targets) => onMapping(category, targets)}
+                />
+              </div>
+            ))}
+        </section>
       )}
     </div>
   );

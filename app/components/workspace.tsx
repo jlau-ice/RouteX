@@ -135,14 +135,19 @@ export default function Workspace({
   baseCounts,
   baseCount,
   storageMode,
+  managed,
+  adminEnabled,
 }: {
   baseCounts: Record<string, number>;
   baseCount: number;
   storageMode: StorageMode;
+  adminEnabled?: boolean;
+  managed?: { id: string; revision: string; config: AppConfig };
 }) {
   const localDatabase = storageMode === "postgres";
   const savedKey = localDatabase ? `${SAVED_KEY}-postgres` : SAVED_KEY;
-  const storageLabel = localDatabase ? "本机数据库" : "云端";
+  const storageLabel = localDatabase ? "服务器数据库" : "云端";
+  const [revision, setRevision] = useState(managed?.revision);
   const [config, setConfig] = useState<AppConfig>(buildDefaultConfig);
   const [ready, setReady] = useState(false);
   const [saved, setSaved] = useState<Saved | null>(null);
@@ -164,6 +169,7 @@ export default function Workspace({
   const [storageFailed, setStorageFailed] = useState(false);
   const fileInput = useRef<HTMLInputElement>(null);
   const requestId = useRef(0);
+  const exiting = useRef(false);
 
   const fetchPreview = useCallback(async (draft: AppConfig) => {
     const issue = validateAppConfig(draft);
@@ -205,6 +211,27 @@ export default function Workspace({
   useEffect(() => {
     const timer = window.setTimeout(async () => {
       setOrigin(window.location.origin);
+      if (managed) {
+        const draft = withIds(managed.config);
+        setConfig(draft);
+        setSaved({
+          id: managed.id,
+          editKey: "",
+          url: `/api/sub?id=${managed.id}`,
+          config: draft,
+          storage: storageMode,
+        });
+        setReady(true);
+        setBusy("正在刷新节点");
+        try {
+          await fetchPreview(draft);
+        } catch (error) {
+          setMessage({ text: (error as Error).message, error: true });
+        } finally {
+          setBusy("");
+        }
+        return;
+      }
       let draft = buildDefaultConfig();
       try {
         const raw = localStorage.getItem(DRAFT_KEY);
@@ -266,10 +293,10 @@ export default function Workspace({
       }
     }, 0);
     return () => window.clearTimeout(timer);
-  }, [fetchPreview, restoreSaved, savedKey, storageMode]);
+  }, [fetchPreview, restoreSaved, savedKey, storageMode, managed]);
 
   useEffect(() => {
-    if (!ready) return;
+    if (!ready || managed) return;
     try {
       localStorage.setItem(DRAFT_KEY, JSON.stringify(config));
       if (saved) localStorage.setItem(savedKey, JSON.stringify(saved));
@@ -277,7 +304,7 @@ export default function Workspace({
     } catch {
       window.setTimeout(() => setStorageFailed(true), 0);
     }
-  }, [config, saved, ready, savedKey]);
+  }, [config, saved, ready, savedKey, managed]);
 
   const sourceKey = fingerprint(config);
   const currentPreview = preview?.key === sourceKey ? preview.data : null;
@@ -315,6 +342,24 @@ export default function Workspace({
   ];
   const dirty =
     !saved || JSON.stringify(config) !== JSON.stringify(saved.config);
+  useEffect(() => {
+    if (!managed || !ready || !dirty) return;
+    const warn = (event: BeforeUnloadEvent) => {
+      if (exiting.current) return;
+      event.preventDefault();
+      event.returnValue = true;
+    };
+    window.addEventListener("beforeunload", warn);
+    return () => window.removeEventListener("beforeunload", warn);
+  }, [managed, ready, dirty]);
+  const logout = () =>
+    run("正在退出", async () => {
+      if (dirty && !window.confirm("退出会丢失尚未发布的修改，确定退出？"))
+        return;
+      await jsonRequest("/api/admin", { method: "DELETE" });
+      exiting.current = true;
+      window.location.replace("/admin");
+    });
   const subUrl = saved ? `${origin}/api/sub?id=${saved.id}` : "";
   const activeCount = config.subscriptions.filter(
     (source) => source.enabled !== false,
@@ -356,6 +401,21 @@ export default function Workspace({
       const result = await fetchPreview(draft);
       if (!result.allNodes.length)
         throw new Error("没有可用节点，请先检查订阅来源");
+      if (managed) {
+        if (!saved || !revision) throw new Error("请重新加载配置");
+        const data = await jsonRequest<{ revision: string }>("/api/admin", {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ id: managed.id, revision, config: draft }),
+        });
+        setRevision(data.revision);
+        setSaved({ ...saved, config: draft });
+        setView("publish");
+        setMessage({
+          text: "原链接已更新，在 Clash 中刷新订阅即可应用本次修改。",
+        });
+        return;
+      }
       const update = saved && !newLink;
       const data = await jsonRequest<{ id: string; editKey?: string }>(
         "/api/config",
@@ -555,16 +615,17 @@ export default function Workspace({
       if (issue) throw new Error(issue);
       const next = withIds(draft);
       setConfig(next);
-      setSaved(
-        validSaved(value.saved) &&
-          (value.saved.storage ?? "supabase") === storageMode
-          ? {
-              ...value.saved,
-              url: `/api/sub?id=${value.saved.id}`,
-              config: withIds(value.saved.config ?? draft),
-            }
-          : null,
-      );
+      if (!managed)
+        setSaved(
+          validSaved(value.saved) &&
+            (value.saved.storage ?? "supabase") === storageMode
+            ? {
+                ...value.saved,
+                url: `/api/sub?id=${value.saved.id}`,
+                config: withIds(value.saved.config ?? draft),
+              }
+            : null,
+        );
       setPreview(null);
       setYamlText("");
       setMessage({ text: "备份已导入。刷新节点后，可以继续编辑和发布。" });
@@ -578,7 +639,11 @@ export default function Workspace({
         跳转到内容
       </a>
       <aside className="sidebar">
-        <Link className="brand" href="/" aria-label="RouteX 首页">
+        <Link
+          className="brand"
+          href={managed ? "/admin" : "/"}
+          aria-label="RouteX 首页"
+        >
           <span className="brand-mark">
             <Icon name="route" />
           </span>
@@ -618,11 +683,13 @@ export default function Workspace({
         <div className="sidebar-bottom">
           <span className="avatar">RX</span>
           <div>
-            个人配置空间
+            {managed ? "管理员工作区" : "个人配置空间"}
             <small>
-              {localDatabase
-                ? "LOCAL DRAFT + LOCAL DATABASE"
-                : "LOCAL DRAFT + CLOUD SYNC"}
+              {managed
+                ? "ADMIN"
+                : localDatabase
+                  ? "LOCAL DRAFT + DATABASE"
+                  : "LOCAL DRAFT + CLOUD SYNC"}
             </small>
           </div>
         </div>
@@ -637,12 +704,33 @@ export default function Workspace({
               className={`draft-status ${storageFailed ? "danger-text" : ""}`}
             >
               <span className="status-dot" />
-              {!ready
-                ? "恢复草稿中"
-                : storageFailed
-                  ? "草稿未能保存"
-                  : "草稿自动保存"}
+              {managed
+                ? !ready
+                  ? "正在加载"
+                  : dirty
+                    ? "修改未发布"
+                    : "已从服务器加载"
+                : !ready
+                  ? "恢复草稿中"
+                  : storageFailed
+                    ? "草稿未能保存"
+                    : "草稿自动保存"}
             </span>
+            {managed ? (
+              <button
+                className="admin-action"
+                onClick={logout}
+                disabled={!!busy || !ready}
+              >
+                退出登录
+              </button>
+            ) : (
+              adminEnabled && (
+                <Link className="admin-action" href="/admin">
+                  管理员登录
+                </Link>
+              )
+            )}
             <button
               className="icon-button"
               title="导入配置备份"
@@ -660,10 +748,16 @@ export default function Workspace({
               onClick={() => {
                 downloadFile(
                   "routex-backup.json",
-                  JSON.stringify({ version: 1, config, saved }, null, 2),
+                  JSON.stringify(
+                    { version: 1, config, saved: managed ? undefined : saved },
+                    null,
+                    2,
+                  ),
                 );
                 setMessage({
-                  text: "备份已下载，包含订阅和编辑凭证，请妥善保管。",
+                  text: managed
+                    ? "备份含订阅地址，请妥善保管。"
+                    : "备份已下载，包含订阅和编辑凭证，请妥善保管。",
                 });
               }}
             >
@@ -732,7 +826,9 @@ export default function Workspace({
               </button>
               <button
                 className="button primary"
-                disabled={!!busy || !ready || !activeCount}
+                disabled={
+                  !!busy || !ready || !activeCount || (!!managed && !dirty)
+                }
                 onClick={() => void publish()}
               >
                 <Icon name="send" />
@@ -1388,8 +1484,8 @@ export default function Workspace({
                     </p>
                     {localDatabase && (
                       <p>
-                        配置保存在本机 PostgreSQL 中。客户端刷新订阅时，
-                        请保持这台电脑上的 RouteX 运行。
+                        配置保存在运行 RouteX
+                        的服务器上。客户端刷新订阅时，请保持服务在线。
                       </p>
                     )}
                     <div className={`publish-status ${dirty ? "pending" : ""}`}>
@@ -1430,7 +1526,7 @@ export default function Workspace({
                             : "已是最新配置"
                           : "保存并生成订阅链接"}
                       </button>
-                      {saved && (
+                      {saved && !managed && (
                         <button
                           className="button"
                           onClick={() => void publish(true)}
@@ -1481,8 +1577,12 @@ export default function Workspace({
                 <section className="panel">
                   <div className="panel-heading">
                     <div>
-                      <h2>配置预览与恢复</h2>
-                      <p>查看生成的 Clash YAML，或在新设备恢复你的编辑空间。</p>
+                      <h2>配置预览{!managed && "与恢复"}</h2>
+                      <p>
+                        {managed
+                          ? "在其他设备登录管理员账号即可继续编辑已发布的配置。"
+                          : "查看生成的 Clash YAML，或在新设备恢复你的编辑空间。"}
+                      </p>
                     </div>
                     <button
                       className="button small-button"
@@ -1514,47 +1614,56 @@ export default function Workspace({
                       </pre>
                     </div>
                   )}
-                  <div className="recovery">
-                    <div>
-                      <h3>在其他设备继续编辑</h3>
-                      <p>备份包含订阅地址及编辑权限，请妥善保管。</p>
+                  {!managed && (
+                    <div className="recovery">
+                      <div>
+                        <h3>在其他设备继续编辑</h3>
+                        <p>备份包含订阅地址及编辑权限，请妥善保管。</p>
+                      </div>
+                      {saved && (
+                        <button
+                          className="button small-button"
+                          onClick={() =>
+                            void copy(
+                              `${saved.id} ${saved.editKey}`,
+                              "编辑凭证",
+                            )
+                          }
+                        >
+                          <Icon name="copy" />
+                          复制编辑凭证
+                        </button>
+                      )}
+                      <div className="recovery-input">
+                        <input
+                          aria-label="配置编辑凭证"
+                          type="password"
+                          autoComplete="off"
+                          placeholder="粘贴配置 ID 和编辑凭证，以空格分隔"
+                          value={loadInput}
+                          onChange={(event) => setLoadInput(event.target.value)}
+                        />
+                        <button
+                          className="button"
+                          onClick={() =>
+                            void run("正在恢复配置", async () => {
+                              const [id, key] = loadInput
+                                .trim()
+                                .split(/\s+/, 2);
+                              if (!id || !key)
+                                throw new Error(
+                                  "请填写完整的配置 ID 和编辑凭证",
+                                );
+                              await restoreSaved(id, key);
+                            })
+                          }
+                          disabled={!loadInput.trim()}
+                        >
+                          恢复配置 <Icon name="arrow" />
+                        </button>
+                      </div>
                     </div>
-                    {saved && (
-                      <button
-                        className="button small-button"
-                        onClick={() =>
-                          void copy(`${saved.id} ${saved.editKey}`, "编辑凭证")
-                        }
-                      >
-                        <Icon name="copy" />
-                        复制编辑凭证
-                      </button>
-                    )}
-                    <div className="recovery-input">
-                      <input
-                        aria-label="配置编辑凭证"
-                        type="password"
-                        autoComplete="off"
-                        placeholder="粘贴配置 ID 和编辑凭证，以空格分隔"
-                        value={loadInput}
-                        onChange={(event) => setLoadInput(event.target.value)}
-                      />
-                      <button
-                        className="button"
-                        onClick={() =>
-                          void run("正在恢复配置", async () => {
-                            const [id, key] = loadInput.trim().split(/\s+/, 2);
-                            if (!id || !key)
-                              throw new Error("请填写完整的配置 ID 和编辑凭证");
-                            await restoreSaved(id, key);
-                          })
-                        }
-                        disabled={!loadInput.trim()}
-                      >
-                        恢复配置 <Icon name="arrow" />
-                      </button>
-                    </div>
-                  </div>
+                  )}
                 </section>
               </>
             )}
@@ -1577,7 +1686,10 @@ export default function Workspace({
               RouteX <span className="muted">/</span> Make every route yours.
             </span>
             <span>
-              本地草稿 · {storageLabel}同步 <span className="status-dot" />
+              {managed
+                ? "管理员 · 发布后同步"
+                : `本地草稿 · ${storageLabel}同步`}{" "}
+              <span className="status-dot" />
             </span>
           </footer>
         </main>

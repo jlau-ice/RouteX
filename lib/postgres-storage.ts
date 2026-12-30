@@ -82,3 +82,25 @@ export async function loadEditableConfig(id: string, editSecretHash: string) {
   );
   return readConfig(rows);
 }
+
+// The admin API supplies the configured ID, never an ID chosen by the browser.
+// Preserve the full PostgreSQL timestamp precision for conditional writes.
+export async function loadManagedConfig(id: string) {
+  const { rows } = await database().query<{ config: unknown; revision: string }>(
+    "select config, updated_at::text as revision from public.routex_configs where id = $1::uuid",
+    [id],
+  );
+  const config = readConfig(rows);
+  return config && { id, config, revision: rows[0].revision };
+}
+
+export async function updateManagedConfig(id: string, revision: string, config: AppConfig) {
+  assertAppConfig(config);
+  const { rows } = await database().query<{ revision: string }>(
+    `update public.routex_configs set config = $3::jsonb, updated_at = clock_timestamp()
+     where id = $1::uuid and updated_at::text = $2
+     returning updated_at::text as revision`,
+    [id, revision, JSON.stringify(config)],
+  );
+  return rows[0]?.revision ?? null;
+}

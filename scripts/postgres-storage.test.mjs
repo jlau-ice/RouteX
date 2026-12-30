@@ -66,6 +66,55 @@ test("PostgreSQL storage persists configurations and enforces edit credentials w
     await assert.rejects(storage.saveConfig(config, "bad-hash"), /Invalid edit secret hash/);
     await assert.rejects(storage.saveConfig({ ...config, version: 9 }, hash));
 
+    // Exercise the actual admin handlers against the same isolated PostgreSQL fixture.
+    const route = await fs.readFile(path.join(root, "app/api/admin/route.ts"), "utf8");
+    await fs.writeFile(path.join(folder, "admin-route.js"), ts.transpileModule(
+      route.replaceAll("@/lib/", "./"), {
+        compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+      }).outputText);
+    const api = require(path.join(folder, "admin-route.js"));
+    const { NextRequest } = require("next/server");
+    const password = randomBytes(24).toString("base64url");
+    const { execFileSync } = await import("node:child_process");
+    const digest = execFileSync(process.execPath, [path.join(root, "scripts/admin-password.mjs")],
+      { input: password, encoding: "utf8" }).trim().split("=")[1];
+    const origin = "https://fixture.example";
+    const email = "test@fixture.example";
+    const env = { ROUTEX_ADMIN_ORIGIN: origin, ROUTEX_ADMIN_EMAIL: email, ROUTEX_ADMIN_ID: id, ROUTEX_ADMIN_HASH: digest };
+    for (const [key, value] of Object.entries(env)) {
+      const old = process.env[key];
+      process.env[key] = value;
+      t.after(() => { if (old === undefined) delete process.env[key]; else process.env[key] = old; });
+    }
+    let cookie = "";
+    const call = (method, body, source = origin) => api[method](new NextRequest(origin + "/api/admin", {
+      method, headers: { "content-type": "application/json", origin: source, cookie },
+      body: body && JSON.stringify(body),
+    }));
+    assert.equal((await call("GET")).status, 401);
+    assert.equal((await call("PUT", { id, config })).status, 401);
+    assert.equal((await call("POST", { email, password }, "https://other.example")).status, 403);
+    assert.equal((await call("POST", { email, password: "wrong" })).status, 401);
+    const login = await call("POST", { email, password });
+    assert.equal(login.status, 200);
+    const header = login.headers.get("set-cookie");
+    for (const attr of ["HttpOnly", "Secure", "SameSite=strict"]) assert(header.toLowerCase().includes(attr.toLowerCase()));
+    cookie = header.split(";")[0];
+    const current = await (await call("GET")).json();
+    assert.equal(current.id, id);
+    assert.deepEqual(current.config, updated);
+    assert(!current.editKey);
+    const change = { ...current, config };
+    assert.equal((await call("PUT", change, "https://other.example")).status, 403);
+    assert.equal((await call("PUT", { ...change, id: randomUUID() })).status, 400);
+    assert.equal((await call("PUT", change)).status, 200);
+    assert.equal((await call("PUT", change)).status, 409);
+    assert.deepEqual(await storage.loadEditableConfig(id, hash), config);
+    assert.deepEqual(await storage.loadConfig(id), config);
+    assert.equal((await call("DELETE")).status, 200);
+    assert.equal((await call("GET")).status, 401);
+    assert.equal((await call("PUT", change)).status, 401);
+
     // Missing or blank DATABASE_URL preserves the existing cloud backend.
     process.env.DATABASE_URL = " ";
     assert.equal(storage.getStorageMode(), "supabase");
